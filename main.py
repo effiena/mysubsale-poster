@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import secrets
 import sys
 import time
 
@@ -51,7 +52,14 @@ for _suffix, _columns, _caption_cols in (
     _tok = _env("THREADS_ACCESS_TOKEN" + _suffix, "")
     if _uid and _tok:
         ACCOUNTS.append({"user": _uid, "token": _tok, "columns": _columns, "caption_cols": _caption_cols})
-THREADS_ON = bool(ACCOUNTS) and all([CLD_NAME, CLD_KEY, CLD_SECRET])
+# If PUBLIC_BASE_URL is set, photos for Threads are hosted by this Railway app
+# (see app.py) instead of Cloudinary.
+PUBLIC_BASE_URL = _env("PUBLIC_BASE_URL", "").rstrip("/")
+PHOTO_DIR = _env("PHOTO_DIR", "/tmp/photos")
+HOSTED = []
+THREADS_ON = bool(ACCOUNTS) and (bool(PUBLIC_BASE_URL) or all([CLD_NAME, CLD_KEY, CLD_SECRET]))
+if _env("DISABLE_THREADS", "").lower() in ("1", "true", "yes"):
+    THREADS_ON = False  # Telegram only; the Threads columns are ignored
 TH = "https://graph.threads.net/v1.0"
 
 SCOPES = [
@@ -148,7 +156,20 @@ def send_photos(photos, caption):
 
 
 def upload_public(content, name):
-    """Threads needs a public image URL, so each photo is uploaded to Cloudinary."""
+    """Threads needs a public image URL.
+    With PUBLIC_BASE_URL set, the photo is saved here and served by app.py.
+    Otherwise it is uploaded to Cloudinary."""
+    if PUBLIC_BASE_URL:
+        os.makedirs(PHOTO_DIR, exist_ok=True)
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png"):
+            ext = ".jpg"
+        fname = secrets.token_urlsafe(18) + ext  # unguessable name
+        path = os.path.join(PHOTO_DIR, fname)
+        with open(path, "wb") as f:
+            f.write(content)
+        HOSTED.append(path)
+        return f"{PUBLIC_BASE_URL}/photos/{fname}"
     ts = str(int(time.time()))
     folder = "mysubsale"
     signature = hashlib.sha1(f"folder={folder}&timestamp={ts}{CLD_SECRET}".encode()).hexdigest()
@@ -255,7 +276,22 @@ def fetch_photos(drive, row, idx):
     return [(f["name"], download(drive, f["id"]), f["mimeType"]) for f in files]
 
 
+def cleanup_hosted():
+    while HOSTED:
+        try:
+            os.remove(HOSTED.pop())
+        except OSError:
+            pass
+
+
 def main():
+    try:
+        run_job()
+    finally:
+        cleanup_hosted()
+
+
+def run_job():
     sheets, drive = get_services()
     result = sheets.spreadsheets().values().get(
         spreadsheetId=SHEET_ID,
@@ -267,7 +303,17 @@ def main():
         print("Sheet is empty.")
         return
 
-    headers = [h.strip() for h in rows[0]]
+    # Find the header row: the first row that has both Status and Caption.
+    # (Works even if you add a title row above the headers.)
+    hdr = None
+    for r_i, r in enumerate(rows[:15]):
+        names = {Header._n(c) for c in r}
+        if "status" in names and "caption" in names:
+            hdr = r_i
+            break
+    if hdr is None:
+        sys.exit("Could not find a header row with both 'Status' and 'Caption' in the first 15 rows.")
+    headers = [h.strip() for h in rows[hdr]]
     idx = Header(headers)
     for needed in ("Status", "Caption"):
         if needed not in idx:
@@ -283,7 +329,7 @@ def main():
             accounts.append({**acc, "column": col, "caption_col": cap_col})
 
     handled = 0
-    for n, row in enumerate(rows[1:], start=2):  # n = sheet row number
+    for n, row in enumerate(rows[hdr + 1:], start=hdr + 2):  # n = sheet row number
         if handled >= POSTS_PER_RUN:
             break
         status = cell(row, idx, "Status").lower()
