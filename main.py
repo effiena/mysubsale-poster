@@ -17,13 +17,23 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "@mysubsalehomes")
-SHEET_ID = os.environ["SHEET_ID"]
-SHEET_NAME = os.environ.get("SHEET_NAME", "Subsale")
-MAX_PHOTOS = min(int(os.environ.get("MAX_PHOTOS", "10")), 10)
-POSTS_PER_RUN = int(os.environ.get("POSTS_PER_RUN", "1"))
-CREDS_JSON = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
+def _env(name, default=None):
+    value = os.environ.get(name, default)
+    if value is None:
+        sys.exit(f"Missing environment variable: {name}")
+    return value.strip()  # removes stray spaces, tabs and new lines
+
+
+BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")
+CHAT_ID = _env("TELEGRAM_CHAT_ID", "@mysubsalehomes")
+SHEET_ID = _env("SHEET_ID")
+_m = re.search(r"/d/([A-Za-z0-9_-]+)", SHEET_ID)  # allow a full sheet link too
+if _m:
+    SHEET_ID = _m.group(1)
+SHEET_NAME = _env("SHEET_NAME", "Subsale")
+MAX_PHOTOS = min(int(_env("MAX_PHOTOS", "10")), 10)
+POSTS_PER_RUN = int(_env("POSTS_PER_RUN", "1"))
+CREDS_JSON = _env("GOOGLE_SERVICE_ACCOUNT_JSON")
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
