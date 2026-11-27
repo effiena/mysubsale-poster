@@ -6,11 +6,13 @@ from its Google Drive folder, posts them to a Telegram channel as one album
 
 Run once and exit. Schedule it with Railway Cron.
 """
+import hashlib
 import io
 import json
 import os
 import re
 import sys
+import time
 
 import requests
 from google.oauth2 import service_account
@@ -34,6 +36,23 @@ SHEET_NAME = _env("SHEET_NAME", "Subsale")
 MAX_PHOTOS = min(int(_env("MAX_PHOTOS", "10")), 10)
 POSTS_PER_RUN = int(_env("POSTS_PER_RUN", "1"))
 CREDS_JSON = _env("GOOGLE_SERVICE_ACCOUNT_JSON")
+
+# Threads (optional). Up to two accounts. Posting turns on only if Cloudinary
+# and at least one account (user id + token) are set.
+CLD_NAME = _env("CLOUDINARY_CLOUD_NAME", "")
+CLD_KEY = _env("CLOUDINARY_API_KEY", "")
+CLD_SECRET = _env("CLOUDINARY_API_SECRET", "")
+ACCOUNTS = []
+for _suffix, _columns, _caption_cols in (
+    ("", ["Threads 1", "Threads"], ["Caption 1"]),
+    ("_2", ["Threads 2"], ["Caption 2"]),
+):
+    _uid = _env("THREADS_USER_ID" + _suffix, "")
+    _tok = _env("THREADS_ACCESS_TOKEN" + _suffix, "")
+    if _uid and _tok:
+        ACCOUNTS.append({"user": _uid, "token": _tok, "columns": _columns, "caption_cols": _caption_cols})
+THREADS_ON = bool(ACCOUNTS) and all([CLD_NAME, CLD_KEY, CLD_SECRET])
+TH = "https://graph.threads.net/v1.0"
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -128,6 +147,67 @@ def send_photos(photos, caption):
     return tg_check(r)
 
 
+def upload_public(content, name):
+    """Threads needs a public image URL, so each photo is uploaded to Cloudinary."""
+    ts = str(int(time.time()))
+    folder = "mysubsale"
+    signature = hashlib.sha1(f"folder={folder}&timestamp={ts}{CLD_SECRET}".encode()).hexdigest()
+    r = requests.post(
+        f"https://api.cloudinary.com/v1_1/{CLD_NAME}/image/upload",
+        data={"api_key": CLD_KEY, "timestamp": ts, "folder": folder, "signature": signature},
+        files={"file": (name, content)},
+        timeout=120,
+    )
+    data = r.json()
+    if "secure_url" not in data:
+        raise RuntimeError(f"Cloudinary error: {data.get('error', {}).get('message', data)}")
+    return data["secure_url"]
+
+
+def th_post(path, token, **params):
+    r = requests.post(f"{TH}/{path}", data={**params, "access_token": token}, timeout=60)
+    data = r.json()
+    if "id" not in data:
+        raise RuntimeError(f"Threads error: {data.get('error', {}).get('message', data)}")
+    return data["id"]
+
+
+def th_wait(container_id, token):
+    for _ in range(40):
+        r = requests.get(
+            f"{TH}/{container_id}",
+            params={"fields": "status,error_message", "access_token": token},
+            timeout=30,
+        )
+        data = r.json()
+        status = data.get("status")
+        if status == "FINISHED":
+            return
+        if status in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Threads media {status}: {data.get('error_message', '')}")
+        time.sleep(3)
+    raise RuntimeError("Threads media took too long to process")
+
+
+def send_threads(urls, caption, account):
+    """Single photo or a carousel (2-10 photos). urls = public image links."""
+    text = (caption or "")[:500]
+    user, token = account["user"], account["token"]
+    if len(urls) == 1:
+        container = th_post(f"{user}/threads", token, media_type="IMAGE", image_url=urls[0], text=text)
+    else:
+        children = []
+        for u in urls:
+            cid = th_post(f"{user}/threads", token, media_type="IMAGE", image_url=u, is_carousel_item="true")
+            th_wait(cid, token)
+            children.append(cid)
+        container = th_post(
+            f"{user}/threads", token, media_type="CAROUSEL", children=",".join(children), text=text
+        )
+    th_wait(container, token)
+    return th_post(f"{user}/threads_publish", token, creation_id=container)
+
+
 def set_status(sheets, status_col, row_number, value):
     sheets.spreadsheets().values().update(
         spreadsheetId=SHEET_ID,
@@ -135,6 +215,44 @@ def set_status(sheets, status_col, row_number, value):
         valueInputOption="USER_ENTERED",
         body={"values": [[value]]},
     ).execute()
+
+
+class Header(dict):
+    """Column lookup that ignores case, spaces, hyphens and underscores,
+    so 'Threads 2', 'Threads-2' and 'threads_2' all match."""
+
+    @staticmethod
+    def _n(key):
+        return re.sub(r"[\s_-]+", " ", str(key).strip()).lower()
+
+    def __init__(self, headers):
+        super().__init__()
+        for i, h in enumerate(headers):
+            super().__setitem__(self._n(h), i)
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._n(key))
+
+    def get(self, key, default=None):
+        return super().get(self._n(key), default)
+
+    def __contains__(self, key):
+        return super().__contains__(self._n(key))
+
+
+def cell(row, idx, name):
+    i = idx.get(name)
+    return row[i].strip() if i is not None and len(row) > i else ""
+
+
+def fetch_photos(drive, row, idx):
+    folder = folder_id_from_row(row, idx)
+    if not folder:
+        raise RuntimeError("no Drive folder link")
+    files = list_photos(drive, folder)
+    if not files:
+        raise RuntimeError("no photos in folder")
+    return [(f["name"], download(drive, f["id"]), f["mimeType"]) for f in files]
 
 
 def main():
@@ -150,43 +268,82 @@ def main():
         return
 
     headers = [h.strip() for h in rows[0]]
-    idx = {h: i for i, h in enumerate(headers)}
+    idx = Header(headers)
     for needed in ("Status", "Caption"):
         if needed not in idx:
             sys.exit(f"Missing column header: {needed}")
+    accounts = []
+    if THREADS_ON:
+        for acc in ACCOUNTS:
+            col = next((c for c in acc["columns"] if c in idx), None)
+            if col is None:
+                print(f"Add a column headed '{acc['columns'][0]}' to post to that Threads account.")
+                continue
+            cap_col = next((c for c in acc["caption_cols"] if c in idx), None)
+            accounts.append({**acc, "column": col, "caption_col": cap_col})
 
-    posted = 0
+    handled = 0
     for n, row in enumerate(rows[1:], start=2):  # n = sheet row number
-        if posted >= POSTS_PER_RUN:
+        if handled >= POSTS_PER_RUN:
             break
-        status = row[idx["Status"]].strip().lower() if len(row) > idx["Status"] else ""
-        if status != "ready":
+        status = cell(row, idx, "Status").lower()
+        do_telegram = status == "ready"
+        todo = []  # Threads accounts to post to for this row
+        for acc in accounts:
+            th_status = cell(row, idx, acc["column"]).lower()
+            if (do_telegram and th_status != "posted") or th_status == "ready":
+                todo.append(acc)
+        if not (do_telegram or todo):
             continue
 
-        caption = row[idx["Caption"]] if len(row) > idx["Caption"] else ""
-        folder = folder_id_from_row(row, idx)
-        print(f"Row {n}: posting...")
-
+        handled += 1
+        print(f"Row {n}: telegram={do_telegram} threads={[a['column'] for a in todo]}")
+        main_caption = row[idx["Caption"]] if len(row) > idx["Caption"] else ""
         try:
-            if not folder:
-                raise RuntimeError("no Drive folder link")
-            files = list_photos(drive, folder)
-            if not files:
-                raise RuntimeError("no photos in folder")
-            photos = [(f["name"], download(drive, f["id"]), f["mimeType"]) for f in files]
-            send_photos(photos, caption)
-        except Exception as e:  # mark the row so it does not retry forever
+            photos = fetch_photos(drive, row, idx)
+        except Exception as e:
             print(f"Row {n}: FAILED - {e}")
-            set_status(sheets, idx["Status"], n, f"error: {str(e)[:80]}")
-            posted += 1
+            if do_telegram:
+                set_status(sheets, idx["Status"], n, f"error: {str(e)[:80]}")
+            for acc in todo:
+                set_status(sheets, idx[acc["column"]], n, f"error: {str(e)[:80]}")
             continue
 
-        set_status(sheets, idx["Status"], n, "posted")
-        print(f"Row {n}: posted {len(photos)} photo(s).")
-        posted += 1
+        telegram_ok = True
+        if do_telegram:
+            try:
+                send_photos(photos, main_caption)
+                set_status(sheets, idx["Status"], n, "posted")
+                print(f"Row {n}: Telegram posted {len(photos)} photo(s).")
+            except Exception as e:
+                telegram_ok = False
+                print(f"Row {n}: Telegram FAILED - {e}")
+                set_status(sheets, idx["Status"], n, f"error: {str(e)[:80]}")
 
-    if posted == 0:
-        print("Nothing marked ready.")
+        if todo and telegram_ok:
+            try:
+                urls = [upload_public(content, name) for name, content, _ in photos]
+            except Exception as e:
+                urls = None
+                for acc in todo:
+                    set_status(sheets, idx[acc["column"]], n, f"error: {str(e)[:80]}")
+                print(f"Row {n}: upload FAILED - {e}")
+            if urls:
+                for acc in todo:
+                    cc = acc["caption_col"]
+                    cap = main_caption
+                    if cc and len(row) > idx[cc] and row[idx[cc]].strip():
+                        cap = row[idx[cc]]
+                    try:
+                        send_threads(urls, cap, acc)
+                        set_status(sheets, idx[acc["column"]], n, "posted")
+                        print(f"Row {n}: {acc['column']} posted.")
+                    except Exception as e:
+                        print(f"Row {n}: {acc['column']} FAILED - {e}")
+                        set_status(sheets, idx[acc["column"]], n, f"error: {str(e)[:80]}")
+
+    if handled == 0:
+        print("Nothing to post.")
 
 
 if __name__ == "__main__":
